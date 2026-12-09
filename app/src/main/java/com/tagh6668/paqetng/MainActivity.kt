@@ -143,12 +143,12 @@ class MainActivity : ComponentActivity() {
             val selectedConfig: PaqetConfig? = remember(configs, selectedConfigId) {
                 configs.find { it.id == selectedConfigId } ?: configs.firstOrNull()
             }
-            // When user changes the selected profile while connected, restart paqet (and VPN) with the new profile
+            // When user changes the selected profile while connected, restart paqet (and VPN) seamlessly
+            // without sending ACTION_STOP / ACTION_VPN_STOPPED which can race and kill the new session.
             LaunchedEffect(selectedConfigId, isRunning, connectedConfigId) {
                 val newConfig = selectedConfigId?.let { id -> configs.find { it.id == id } }
                 if (isRunning && connectedConfigId != null && newConfig != null && selectedConfigId != connectedConfigId) {
-                    handleDisconnect()
-                    handleConnect(newConfig, connectionMode)
+                    handleSwitchConfig(newConfig, connectionMode)
                 }
             }
             PaqetNGTheme(darkTheme = darkTheme) {
@@ -244,6 +244,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleSwitchConfig(config: PaqetConfig, connectionMode: String) {
+        cancelPendingVpnStart()
+        logBuffer.clear()
+        if (connectionMode == "socks") {
+            logBuffer.append(AppLogBuffer.TAG_VPN, "Switching paqet config (SOCKS-only mode).")
+            viewModel.connect(config) {
+                val svc = Intent(this, com.tagh6668.paqetng.service.SocksNotificationService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc)
+                } else {
+                    startService(svc)
+                }
+            }
+            return
+        }
+        val prepare = VpnService.prepare(this)
+        if (prepare != null) {
+            pendingConnectConfig = config
+            vpnPermissionLauncher.launch(prepare)
+        } else {
+            doConnect(config)
+        }
+    }
+
     private fun doConnect(config: PaqetConfig) {
         cancelPendingVpnStart()
         logBuffer.append(AppLogBuffer.TAG_VPN, "Starting paqet; VPN will start once SOCKS is listening on port ${config.socksPort()}")
@@ -272,8 +296,9 @@ class MainActivity : ComponentActivity() {
                     // Clear the reference after execution to allow cancellation if needed
                     pendingVpnStartRunnable = null
                 }
-            pendingVpnStartRunnable = runnable
-            mainHandler.postDelayed(runnable, 800)
+                cancelPendingVpnStart()
+                pendingVpnStartRunnable = runnable
+                mainHandler.postDelayed(runnable, 800)
             }
         }
     }

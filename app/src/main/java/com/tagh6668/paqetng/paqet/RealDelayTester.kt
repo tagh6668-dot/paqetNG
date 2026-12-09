@@ -24,6 +24,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -54,6 +55,7 @@ class RealDelayTester(
 
     @Volatile private var cancelled = false
     private val activeHandles = Collections.synchronizedList(mutableListOf<TesterHandle>())
+    private val dirSeq = AtomicInteger(0)
 
     data class TesterHandle(
         val id: String,
@@ -97,6 +99,7 @@ class RealDelayTester(
         _results.value = emptyMap()
         _testingIds.value = emptySet()
         activeHandles.clear()
+        try { cleanupOrphanedDirs() } catch (_: Exception) {}
 
         val checkUrl = normalizeCheckUrl(checkUrlRaw)
         val timeout = timeoutMs.coerceIn(3000, 60000)
@@ -183,7 +186,7 @@ class RealDelayTester(
             handle = startIsolatedPaqet(withNet, yaml, port) ?: return -1
             synchronized(activeHandles) { activeHandles.add(handle) }
             if (cancelled) return -1
-            if (!waitPortReady(port, 4000)) {
+            if (!waitPortReady(port, 5000)) {
                 Log.w(TAG, "SOCKS not ready ${config.serverAddr}:$port")
                 return -1
             }
@@ -312,7 +315,7 @@ class RealDelayTester(
     }
 
     private fun startIsolatedPaqet(config: PaqetConfig, yaml: String, port: Int): TesterHandle? {
-        val dir = File(context.filesDir, "paqet_test_${port}_${System.currentTimeMillis()}")
+        val dir = File(context.filesDir, "paqet_test_${port}_${System.currentTimeMillis()}_${dirSeq.incrementAndGet()}")
         dir.mkdirs()
         val cfgFile = File(dir, "config.yaml")
         try { cfgFile.writeText(yaml) } catch (_: Exception) { return null }
@@ -341,72 +344,77 @@ class RealDelayTester(
             else { val t = Thread { h.process?.waitFor() }; t.start(); t.join(500) }
         } catch (_: Exception) {}
         try { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) h.process?.destroyForcibly() } catch (_: Exception) {}
-        try {
-            val cfgPath = h.cfgFile.absolutePath.replace("'", "'\\''")
-            ProcessBuilder("su", "-c", "pkill -9 -f '$cfgPath' || true").redirectErrorStream(true).start().let { p ->
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) p.waitFor(500, TimeUnit.MILLISECONDS) else { val t = Thread { p.waitFor() }; t.start(); t.join(500) }
-                p.destroy()
-            }
-        } catch (_: Exception) {}
-        if (h.antiRstPort != null) removeAntiRst(h.antiRstPort)
+        // Match on unique dir name (never truncated by toybox pkill -f) with adequate su timeout
+        // BEFORE deleting the directory or releasing the anti-RST rule.
+        val pattern = h.dir.name.replace("'", "'\\''")
+        runSu("pkill -9 -f '$pattern' || true", timeoutSeconds = 3)
         try { h.dir.deleteRecursively() } catch (_: Exception) {}
+        if (h.antiRstPort != null) removeAntiRst(h.antiRstPort)
     }
 
-    // Ref-counted anti-RST so parallel testers sharing same server port don't delete each other's rule
+    // Fallback ref-count map if applicationContext is not PaqetNGApplication
     private val antiRstRefCount = mutableMapOf<Int, Int>()
     private val antiRstLock = Any()
 
     private fun installAntiRst(port: Int) {
-        val shouldInstall = synchronized(antiRstLock) {
+        val app = context.applicationContext as? com.tagh6668.paqetng.PaqetNGApplication
+        if (app != null) {
+            app.paqetRunner.acquireTestAntiRst(port)
+            return
+        }
+        synchronized(antiRstLock) {
             val c = (antiRstRefCount[port] ?: 0) + 1
             antiRstRefCount[port] = c
-            c == 1
-        }
-        if (shouldInstall) {
-            val cmd = "iptables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-                      "iptables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-                      "ip6tables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-                      "ip6tables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP"
-            runSu(cmd)
+            if (c == 1) {
+                val cmd = "{ iptables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; } && " +
+                    "{ iptables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; } ; " +
+                    "{ ip6tables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; } && " +
+                    "{ ip6tables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; }"
+                runSu(cmd)
+            }
         }
     }
 
     private fun removeAntiRst(port: Int) {
-        val shouldRemove = synchronized(antiRstLock) {
-            val c = (antiRstRefCount[port] ?: 1) - 1
-            if (c <= 0) { antiRstRefCount.remove(port); true } else { antiRstRefCount[port] = c; false }
+        val app = context.applicationContext as? com.tagh6668.paqetng.PaqetNGApplication
+        if (app != null) {
+            app.paqetRunner.releaseTestAntiRst(port)
+            return
         }
-        if (shouldRemove) {
-            val app = context.applicationContext as? com.tagh6668.paqetng.PaqetNGApplication
-            if (app?.paqetRunner?.activeAntiRstPort == port) {
-                return
+        synchronized(antiRstLock) {
+            val c = (antiRstRefCount[port] ?: 1) - 1
+            if (c <= 0) {
+                antiRstRefCount.remove(port)
+                val cmd = "iptables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                    "iptables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                    "ip6tables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                    "ip6tables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true"
+                runSu(cmd)
+            } else {
+                antiRstRefCount[port] = c
             }
-            val cmd = "iptables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-                      "iptables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-                      "ip6tables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-                      "ip6tables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true"
-            runSu(cmd)
         }
     }
 
-    private fun runSu(cmd: String) {
+    private fun runSu(cmd: String, timeoutSeconds: Long = 5) {
         try {
             val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             val out = java.io.ByteArrayOutputStream()
             val t = Thread { try { p.inputStream.copyTo(out) } catch (_: Exception) {} }
             t.start()
             val exited = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                p.waitFor(5, TimeUnit.SECONDS)
+                p.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             } else {
                 val waiter = Thread { p.waitFor() }
                 waiter.start()
-                waiter.join(5000)
+                waiter.join(timeoutSeconds * 1000)
                 !waiter.isAlive
             }
             if (!exited) {
                 try { p.destroyForcibly() } catch (_: Exception) { p.destroy() }
                 t.interrupt()
             } else {
+                t.join(200)
                 p.destroy()
             }
         } catch (_: Exception) {}
@@ -429,9 +437,12 @@ class RealDelayTester(
         } catch (_: Exception) { null }
     }
 
-    /** Delete orphaned paqet_test_* dirs left from previous crash. Call on app start if needed. */
+    /** Kill orphaned paqet_test_* processes and delete leftover dirs from any prior run/crash. */
     fun cleanupOrphanedDirs() {
         try {
+            if (activeHandles.isEmpty()) {
+                runSu("pkill -9 -f 'paqet_test_' || true", timeoutSeconds = 3)
+            }
             context.filesDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("paqet_test_") }?.forEach {
                 try { it.deleteRecursively() } catch (_: Exception) {}
             }

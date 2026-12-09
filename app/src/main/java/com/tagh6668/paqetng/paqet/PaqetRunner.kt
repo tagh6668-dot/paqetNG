@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Extracts the paqet binary from assets, checks root, and runs/stops paqet with a given config path.
@@ -38,13 +39,20 @@ class PaqetRunner(
     private var lastSessionSummary: String? = null
 
     /** Server port for anti-RST iptables rule; cleared on [stop()]. */
+    @Volatile
     private var lastRawPort: Int? = null
 
     val activeAntiRstPort: Int?
         get() = lastRawPort
 
+    private val startMutex = Any()
+    private val stateLock = Any()
+    private val fwLock = Any()
+    private val testAntiRstRefs = mutableMapOf<Int, Int>()
+    private val sessionGen = AtomicLong(0L)
+
     /**
-     * Serial executor for firewall background operations.
+     * Serial executor for asynchronous firewall cleanup on stop().
      */
     private val fwExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "paqet-fw").apply { isDaemon = true }
@@ -58,29 +66,66 @@ class PaqetRunner(
      * with Android netd during boot/reboot.
      */
     fun installAntiRstRuleBlocking(port: Int) {
-        val cmd = "iptables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-            "iptables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-            "ip6tables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP ; " +
-            "ip6tables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP"
+        synchronized(fwLock) {
+            val cmd4 = "{ iptables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; } && " +
+                "{ iptables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || iptables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; }"
+            val cmd6 = "{ ip6tables -w 5 -t filter -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t filter -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; } && " +
+                "{ ip6tables -w 5 -t mangle -C OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || ip6tables -w 5 -t mangle -I OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP; }"
 
-        val res = runSuBlocking(cmd, tag = "anti-rst install (port=$port)", timeoutSeconds = 6)
-        if (res == null) {
-            android.util.Log.e("PaqetRunner", "anti-rst install FAILED port=$port — RST storm will kill raw-TCP! Check root / iptables.")
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst install FAILED port=$port — no protection! Check root/iptables")
-        } else {
-            android.util.Log.i("PaqetRunner", "anti-rst install SUCCESS port=$port")
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst install SUCCESS port=$port (filter+mangle v4/v6)")
+            val res4 = runSuBlocking(cmd4, tag = "anti-rst v4 install (port=$port)", timeoutSeconds = 6)
+            val res6 = runSuBlocking(cmd6, tag = "anti-rst v6 install (port=$port)", timeoutSeconds = 6)
+            if (res4 == null) {
+                android.util.Log.e("PaqetRunner", "anti-rst IPv4 install FAILED port=$port — RST storm will kill raw-TCP! Check root / iptables.")
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst IPv4 install FAILED port=$port — no protection! Check root/iptables")
+            } else if (res6 == null) {
+                android.util.Log.w("PaqetRunner", "anti-rst IPv4 OK, IPv6 install FAILED port=$port")
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst IPv4 SUCCESS, IPv6 FAILED port=$port")
+            } else {
+                android.util.Log.i("PaqetRunner", "anti-rst install SUCCESS port=$port")
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst install SUCCESS port=$port (filter+mangle v4/v6)")
+            }
         }
     }
 
-    /** Removes the anti-RST iptables rule installed by [installAntiRstRuleBlocking]. */
+    /** Removes the anti-RST iptables rule installed by [installAntiRstRuleBlocking] if no longer in use. */
     fun removeAntiRstRuleBlocking(port: Int) {
-        val cmd = "iptables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-            "iptables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-            "ip6tables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
-            "ip6tables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true"
+        synchronized(fwLock) {
+            if (lastRawPort == port || (testAntiRstRefs[port] ?: 0) > 0) {
+                return
+            }
+            val cmd = "iptables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                "iptables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                "ip6tables -w 5 -t filter -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true ; " +
+                "ip6tables -w 5 -t mangle -D OUTPUT -p tcp --dport $port --tcp-flags RST RST -j DROP 2>/dev/null || true"
 
-        runSuBlocking(cmd, tag = "anti-rst remove (port=$port)", timeoutSeconds = 6)
+            runSuBlocking(cmd, tag = "anti-rst remove (port=$port)", timeoutSeconds = 6)
+        }
+    }
+
+    /** Acquires refcounted anti-RST protection for a delay-tester worker under [fwLock]. */
+    fun acquireTestAntiRst(port: Int) {
+        synchronized(fwLock) {
+            val next = (testAntiRstRefs[port] ?: 0) + 1
+            testAntiRstRefs[port] = next
+            if (next == 1) {
+                installAntiRstRuleBlocking(port)
+            }
+        }
+    }
+
+    /** Releases refcounted anti-RST protection for a delay-tester worker; skips removal if VPN uses [port]. */
+    fun releaseTestAntiRst(port: Int) {
+        synchronized(fwLock) {
+            val cur = (testAntiRstRefs[port] ?: 1) - 1
+            if (cur <= 0) {
+                testAntiRstRefs.remove(port)
+                if (lastRawPort != port) {
+                    removeAntiRstRuleBlocking(port)
+                }
+            } else {
+                testAntiRstRefs[port] = cur
+            }
+        }
     }
 
     /** Parse server port from generated YAML: server:\n  addr: "host:port" . Supports [ipv6]:port and bare ipv6. */
@@ -250,64 +295,58 @@ class PaqetRunner(
     }
 
     /**
-     * Blocking check: runs `su -c "id"` and returns true if exit code is 0.
+     * Blocking check: runs `su -c "id"` and returns true only if it completes with exit code 0.
      */
     fun isRootAvailableBlocking(): Boolean {
         return try {
             val p = ProcessBuilder("su", "-c", "id")
                 .redirectErrorStream(true)
                 .start()
-            val exit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val reader = Thread { try { p.inputStream.readBytes() } catch (_: Exception) {} }.apply { isDaemon = true; start() }
+            val completed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 p.waitFor(5, TimeUnit.SECONDS)
             } else {
-                // For API < 26, use a thread with timeout
-                var exited = false
-                val thread = Thread {
-                    exited = p.waitFor() == 0
-                }
+                var ok = false
+                val thread = Thread { ok = p.waitFor() == 0 }
                 thread.start()
                 thread.join(5000)
-                exited
+                ok
             }
+            reader.join(200)
+            val exitOk = completed && try { p.exitValue() == 0 } catch (_: Exception) { false }
             p.destroy()
-            exit
+            exitOk
         } catch (_: Exception) {
             false
         }
     }
 
     /**
-     * Kills any running paqet binary process (e.g. orphaned from a previous run).
-     * Uses the binary path so only the extracted paqet executable is killed, not the app process.
-     * Safe to call when no paqet is running.
+     * Kills any running main paqet binary process (e.g. orphaned from a previous run).
+     * Targets only the main paqet binary / config_run.yaml so isolated RealDelayTester
+     * processes are never killed.
      */
     private fun killAnyExistingPaqetBlocking() {
         if (!binaryFile.exists()) return
         try {
             val path = binaryFile.absolutePath
             val escapedPath = path.replace("'", "'\\''")
-            val cmd = "pkill -9 -f '$escapedPath' || true"
+            val cmd = "pkill -9 -f '$escapedPath' || true; pkill -9 -f 'config_run.yaml' || true"
             val p = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
+            val reader = Thread { try { p.inputStream.readBytes() } catch (_: Exception) {} }.apply { isDaemon = true; start() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                p.waitFor(1, TimeUnit.SECONDS)
+                p.waitFor(3, TimeUnit.SECONDS)
             } else {
-                // For API < 26, use a thread with timeout
-                val thread = Thread {
-                    p.waitFor()
-                }
+                val thread = Thread { p.waitFor() }
                 thread.start()
-                thread.join(1000)
+                thread.join(3000)
             }
+            reader.join(200)
             p.destroy()
-            try {
-                val sweep = ProcessBuilder("su", "-c", "pkill -9 -f 'paqet.*run -c' || true").redirectErrorStream(true).start()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) sweep.waitFor(1, TimeUnit.SECONDS) else { val tt = Thread { sweep.waitFor() }; tt.start(); tt.join(1000) }
-                sweep.destroy()
-            } catch (_: Exception) {}
             Thread.sleep(150)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             // ignore
         }
     }
@@ -321,77 +360,137 @@ class PaqetRunner(
      * @return true if the process was started (root + binary available)
      */
     fun startWithYaml(configYaml: String, sessionSummary: String? = null, serverPort: Int? = null): Boolean {
-        if (!ensureBinary()) return false
-        if (!isRootAvailableBlocking()) return false
-        val newPort = serverPort ?: parseServerPortFromYaml(configYaml)
-        stop()
-        outputReaderThread?.join(500)
-        outputReaderThread = null
-        killAnyExistingPaqetBlocking()
-        lastConfigYaml = configYaml
-        lastSessionSummary = sessionSummary
-        lastRawPort = newPort
-
-        // Install anti-RST iptables rule synchronously BEFORE starting the paqet process!
-        // This is critical: if paqet starts before the rule is active, the first inbound
-        // SYN-ACK triggers an immediate kernel TCP RST that destroys raw-TCP connections (IPv4).
-        if (newPort != null) {
-            installAntiRstRuleBlocking(newPort)
-        } else {
-            android.util.Log.e("PaqetRunner", "parseServerPortFromYaml returned null — anti-RST NOT installed! yaml preview=${configYaml.take(800)}")
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst SKIP: could not parse server port from YAML — RST protection disabled! preview=${configYaml.take(400)}")
-        }
-        val configFile = File(paqetDir, "config_run.yaml")
-        return try {
-            configFile.writeText(configYaml)
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "=== paqet start ===")
-            sessionSummary?.let { logBuffer?.append(AppLogBuffer.TAG_SESSION, it) }
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "config: $configFile")
-            val binaryPath = binaryFile.absolutePath
-            val configPath = configFile.absolutePath
-            val command = "$binaryPath run -c $configPath"
-            logBuffer?.append(AppLogBuffer.TAG_PAQET, "command: $command")
-            process = ProcessBuilder("su", "-c", command)
-                .directory(paqetDir)
-                .redirectErrorStream(true)
-                .start()
-            stopRequested = false
-            _isRunning.value = true
-            val proc = process
-            if (proc != null && logBuffer != null) {
-                outputReaderThread = Thread {
-                    try {
-                        BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
-                            lines.forEach { line ->
-                                logBuffer.append(AppLogBuffer.TAG_PAQET, line)
-                            }
-                        }
-                        logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
-                    } catch (e: IOException) {
-                        // Stream closed when process is destroyed (e.g. stop() on another thread)
-                        logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
-                    }
-                }.apply { isDaemon = true; start() }
-            }
-            Thread {
-                val proc = process
-                val exitCode = proc?.waitFor() ?: -1
-                _isRunning.value = false
+        synchronized(startMutex) {
+            if (!ensureBinary()) return false
+            if (!isRootAvailableBlocking()) return false
+            val newPort = serverPort ?: parseServerPortFromYaml(configYaml)
+            val myGen = sessionGen.incrementAndGet()
+            val prevPort: Int?
+            val oldProc: Process?
+            synchronized(stateLock) {
+                stopRequested = true
+                prevPort = lastRawPort
+                lastRawPort = newPort
+                oldProc = process
                 process = null
-                if (!stopRequested) {
-                    val yaml = lastConfigYaml
-                    val summary = lastSessionSummary
-                    if (yaml != null) {
-                        logBuffer?.append(AppLogBuffer.TAG_SESSION, "paqet exited unexpectedly (exitCode=$exitCode); will attempt restart if enabled")
-                        onCrashed?.invoke(yaml, summary)
+                lastConfigYaml = configYaml
+                lastSessionSummary = sessionSummary
+            }
+
+            if (oldProc != null) {
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "=== paqet restart ===")
+                try { oldProc.destroy() } catch (_: Exception) {}
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) oldProc.waitFor(1, TimeUnit.SECONDS)
+                    else { val t = Thread { oldProc.waitFor() }; t.start(); t.join(1000) }
+                } catch (_: Exception) {}
+                try { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) oldProc.destroyForcibly() } catch (_: Exception) {}
+            }
+            outputReaderThread?.join(500)
+            outputReaderThread = null
+            killAnyExistingPaqetBlocking()
+
+            if (sessionGen.get() != myGen) {
+                synchronized(stateLock) { if (process == null) _isRunning.value = false }
+                return false
+            }
+
+            if (prevPort != null && prevPort != newPort) {
+                removeAntiRstRuleBlocking(prevPort)
+            }
+
+            // Install anti-RST iptables rule synchronously BEFORE starting the paqet process!
+            // This is critical: if paqet starts before the rule is active, the first inbound
+            // SYN-ACK triggers an immediate kernel TCP RST that destroys raw-TCP connections (IPv4).
+            if (newPort != null) {
+                installAntiRstRuleBlocking(newPort)
+            } else {
+                android.util.Log.e("PaqetRunner", "parseServerPortFromYaml returned null — anti-RST NOT installed! yaml preview=${configYaml.take(800)}")
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "anti-rst SKIP: could not parse server port from YAML — RST protection disabled! preview=${configYaml.take(400)}")
+            }
+
+            if (sessionGen.get() != myGen) {
+                synchronized(stateLock) { if (process == null) _isRunning.value = false }
+                if (newPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(newPort) }
+                return false
+            }
+
+            val configFile = File(paqetDir, "config_run.yaml")
+            return try {
+                configFile.writeText(configYaml)
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "=== paqet start ===")
+                sessionSummary?.let { logBuffer?.append(AppLogBuffer.TAG_SESSION, it) }
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "config: $configFile")
+                val binaryPath = binaryFile.absolutePath
+                val configPath = configFile.absolutePath
+                val command = "$binaryPath run -c $configPath"
+                logBuffer?.append(AppLogBuffer.TAG_PAQET, "command: $command")
+                val newProc = ProcessBuilder("su", "-c", command)
+                    .directory(paqetDir)
+                    .redirectErrorStream(true)
+                    .start()
+                var aborted = false
+                synchronized(stateLock) {
+                    if (sessionGen.get() != myGen) {
+                        aborted = true
+                    } else {
+                        process = newProc
+                        stopRequested = false
+                        _isRunning.value = true
                     }
                 }
-            }.start()
-            true
-        } catch (e: Exception) {
-            logBuffer?.append(AppLogBuffer.TAG_SESSION, "start failed: ${e.message}")
-            _isRunning.value = false
-            false
+                if (aborted) {
+                    try { newProc.destroyForcibly() } catch (_: Exception) { newProc.destroy() }
+                    killAnyExistingPaqetBlocking()
+                    synchronized(stateLock) { if (process == null) _isRunning.value = false }
+                    if (newPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(newPort) }
+                    return false
+                }
+                if (logBuffer != null) {
+                    outputReaderThread = Thread {
+                        try {
+                            BufferedReader(InputStreamReader(newProc.inputStream)).useLines { lines ->
+                                lines.forEach { line ->
+                                    logBuffer.append(AppLogBuffer.TAG_PAQET, line)
+                                }
+                            }
+                            logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
+                        } catch (_: IOException) {
+                            // Stream closed when process is destroyed (e.g. stop() on another thread)
+                            logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+                Thread {
+                    val exitCode = newProc.waitFor()
+                    var crashedYaml: String? = null
+                    var crashedSummary: String? = null
+                    synchronized(stateLock) {
+                        if (process === newProc && sessionGen.get() == myGen) {
+                            _isRunning.value = false
+                            process = null
+                            if (!stopRequested) {
+                                crashedYaml = lastConfigYaml
+                                crashedSummary = lastSessionSummary
+                            }
+                        }
+                    }
+                    if (crashedYaml != null) {
+                        logBuffer?.append(AppLogBuffer.TAG_SESSION, "paqet exited unexpectedly (exitCode=$exitCode); will attempt restart if enabled")
+                        onCrashed?.invoke(crashedYaml!!, crashedSummary)
+                    }
+                }.start()
+                true
+            } catch (e: Exception) {
+                logBuffer?.append(AppLogBuffer.TAG_SESSION, "start failed: ${e.message}")
+                synchronized(stateLock) {
+                    if (sessionGen.get() == myGen) {
+                        _isRunning.value = false
+                        process = null
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -401,15 +500,21 @@ class PaqetRunner(
      * Clears stored config so we do not auto-restart after user disconnect.
      */
     fun stop() {
-        stopRequested = true
-        lastConfigYaml = null
-        lastSessionSummary = null
-        val fwPort = lastRawPort
-        lastRawPort = null
+        val fwPort: Int?
+        val p: Process?
+        val myGen: Long
+        synchronized(stateLock) {
+            myGen = sessionGen.incrementAndGet()
+            stopRequested = true
+            lastConfigYaml = null
+            lastSessionSummary = null
+            fwPort = lastRawPort
+            lastRawPort = null
+            p = process
+            process = null
+            _isRunning.value = false
+        }
         if (fwPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(fwPort) }
-        val p = process
-        process = null
-        _isRunning.value = false
         if (p != null) {
             logBuffer?.append(AppLogBuffer.TAG_SESSION, "=== paqet stop ===")
             p.destroy()
@@ -417,10 +522,7 @@ class PaqetRunner(
                 val terminated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     p.waitFor(2, TimeUnit.SECONDS)
                 } else {
-                    // For API < 26, use a thread with timeout
-                    val thread = Thread {
-                        p.waitFor()
-                    }
+                    val thread = Thread { p.waitFor() }
                     thread.start()
                     thread.join(2000)
                     !thread.isAlive
@@ -429,16 +531,23 @@ class PaqetRunner(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         p.destroyForcibly()
                     } else {
-                        // For API < 26, destroy() is already called, try again
                         p.destroy()
                     }
                 }
                 outputReaderThread?.join(1000)
-                outputReaderThread = null
-                killAnyExistingPaqetBlocking()
+                val stillStopped = synchronized(stateLock) { sessionGen.get() == myGen && process == null }
+                if (stillStopped) {
+                    outputReaderThread = null
+                    killAnyExistingPaqetBlocking()
+                }
             }.start()
         } else {
-            Thread { killAnyExistingPaqetBlocking() }.start()
+            Thread {
+                val stillStopped = synchronized(stateLock) { sessionGen.get() == myGen && process == null }
+                if (stillStopped) {
+                    killAnyExistingPaqetBlocking()
+                }
+            }.start()
         }
     }
 

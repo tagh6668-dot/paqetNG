@@ -141,6 +141,12 @@ class PaqetNGVpnService : VpnService() {
         return START_STICKY
     }
 
+    override fun onRevoke() {
+        tearDown()
+        stopSelf()
+        super.onRevoke()
+    }
+
     override fun onDestroy() {
         serviceScope.cancel()
         tearDown()

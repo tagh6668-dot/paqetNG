@@ -1,5 +1,19 @@
 # Changelog
 
+## [v1.3.18]
+
+### Fix
+- **رفع Race Condition در مدیریت رول‌های anti-RST (`PaqetRunner.kt`)**:
+  - حذف ناهمگام رول `anti-RST` در `stop()` دیگر با نصب همگام در `startWithYaml()` تداخل ندارد (جداسازی `startMutex` / `stateLock` / `fwLock` و ردیابی نسل نشست با `sessionGen`).
+  - دستور نصب `anti-RST` برای IPv4 و IPv6 به‌صورت جداگانه با `{ ...; } && { ...; }` بررسی می‌شود تا شکست یکی باعث گزارش موفق کاذب نشود.
+  - اصلاح `isRootAvailableBlocking()` برای بررسی واقعی `exitValue == 0` و محدودسازی `killAnyExistingPaqetBlocking()` به باینری اصلی و `config_run.yaml`.
+- **جلوگیری از یتیم‌شدن پروسه‌های `RealDelayTester` و همگام‌سازی refcount قوانین `anti-RST`**:
+  - افزایش مهلت `pkill -9` به ۳ ثانیه و تطبیق بر اساس نام یکتای دایرکتوری تست (`paqet_test_<port>_<ts>_<seq>`) قبل از حذف پوشه و آزادسازی رول فایروال.
+  - پاکسازی خودکار پروسه‌ها و پوشه‌های `paqet_test_*` باقی‌مانده از کرش‌های قبلی در شروع `testAll()` و اشتراک قفل فایروال با `PaqetRunner` (`acquireTestAntiRst` / `releaseTestAntiRst`).
+- **رفع تداخل تغییر پروفایل در حالت متصل (`MainActivity.kt` و `HomeViewModel.kt`)**:
+  - تغییر پروفایل در حالت فعال از مسیر مستقیم `handleSwitchConfig` انجام می‌شود تا ارسال هم‌زمان `ACTION_STOP` و broadcast `ACTION_VPN_STOPPED` باعث قطع فوری نشست جدید و پاک‌شدن `anti-RST` نشود.
+  - همگام‌سازی `_connectedConfigId` با وضعیت واقعی `paqetRunner.isRunning` و پیاده‌سازی `onRevoke()` در `PaqetNGVpnService`.
+
 ## [v1.3.17]
 
 ### Fix

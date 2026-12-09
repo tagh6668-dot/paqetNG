@@ -253,7 +253,7 @@ fun HomeScreen(
                                         onClick = {
                                             menuExpanded = false
                                             viewModel.testRealDelays()
-                                            scope.launch { snackbarHostState.showSnackbar("Testing ${configs.size} configs (x10 parallel)...") }
+                                            scope.launch { snackbarHostState.showSnackbar("Testing ${configs.size} configs (x${com.tagh6668.paqetng.paqet.RealDelayTester.CONCURRENCY} parallel)...") }
                                         }
                                     )
                                 }

@@ -87,6 +87,11 @@ class HomeViewModel(
             }
         }
         viewModelScope.launch {
+            paqetRunner.isRunning.collectLatest { running ->
+                if (!running) _connectedConfigId.value = null
+            }
+        }
+        viewModelScope.launch {
             val lastId = settingsRepository.lastSelectedConfigId.first()
             if (!lastId.isNullOrEmpty()) _selectedConfigId.value = lastId
         }
