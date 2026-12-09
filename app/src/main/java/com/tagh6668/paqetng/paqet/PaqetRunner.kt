@@ -45,11 +45,18 @@ class PaqetRunner(
     val activeAntiRstPort: Int?
         get() = lastRawPort
 
+    @Volatile
+    var lastStartError: String? = null
+        private set
+
     private val startMutex = Any()
     private val stateLock = Any()
     private val fwLock = Any()
+    private val binaryLock = Any()
     private val testAntiRstRefs = mutableMapOf<Int, Int>()
     private val sessionGen = AtomicLong(0L)
+    @Volatile
+    private var paqetPid: Int? = null
 
     /**
      * Serial executor for asynchronous firewall cleanup on stop().
@@ -222,8 +229,8 @@ class PaqetRunner(
      * Always ensures the on-disk binary matches the APK asset (fixes stale binary after APK update).
      * Uses streaming SHA-256 compare to avoid 16 MB allocation on Main thread (Bug #4).
      */
-    fun ensureBinary(): Boolean {
-        return try {
+    fun ensureBinary(): Boolean = synchronized(binaryLock) {
+        try {
             val assetPath = getPaqetAssetPath()
             if (!binaryFile.exists() || !binaryFile.canExecute()) {
                 copyAssetToFile(assetPath, binaryFile)
@@ -242,8 +249,6 @@ class PaqetRunner(
                 return true
             }
             if (assetLen == -1L) {
-                // No length info — fall back to digest mismatch => rewrite
-                // If digest failed (e.g. asset not readable), rewrite anyway
                 if (assetDigest == null || fileDigest == null) {
                     copyAssetToFile(assetPath, binaryFile)
                     return true
@@ -251,17 +256,36 @@ class PaqetRunner(
             }
             copyAssetToFile(assetPath, binaryFile)
             true
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            android.util.Log.e("PaqetRunner", "ensureBinary failed: ${e.message}", e)
+            logBuffer?.append(AppLogBuffer.TAG_SESSION, "ensureBinary FAILED: ${e.message}")
             false
         }
     }
 
     private fun copyAssetToFile(assetPath: String, dst: File) {
-        context.assets.open(assetPath).use { input ->
-            dst.parentFile?.mkdirs()
-            dst.outputStream().use { out -> input.copyTo(out) }
+        val parent = dst.parentFile ?: paqetDir
+        parent.mkdirs()
+        // Write to sibling temp file and rename atomically so an active process executing the
+        // old binary inode never causes ETXTBSY (Text file busy).
+        val tmp = File(parent, "${dst.name}.tmp.${android.os.Process.myPid()}")
+        try {
+            context.assets.open(assetPath).use { input ->
+                tmp.outputStream().use { out -> input.copyTo(out) }
+            }
+            tmp.setExecutable(true, false)
+            if (!tmp.renameTo(dst)) {
+                dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    throw IOException("Failed to move ${tmp.absolutePath} to ${dst.absolutePath}")
+                }
+            }
+            dst.setExecutable(true, false)
+        } finally {
+            if (tmp.exists()) {
+                try { tmp.delete() } catch (_: Exception) {}
+            }
         }
-        dst.setExecutable(true, false)
     }
 
     private fun sha256OfAsset(assetPath: String): ByteArray? = try {
@@ -323,15 +347,18 @@ class PaqetRunner(
 
     /**
      * Kills any running main paqet binary process (e.g. orphaned from a previous run).
-     * Targets only the main paqet binary / config_run.yaml so isolated RealDelayTester
-     * processes are never killed.
+     * Uses exact `pgrep -x paqet` + /proc/<pid>/cmdline matching config_run.yaml so it never
+     * self-kills `sh`/`su` and never kills isolated RealDelayTester processes.
      */
-    private fun killAnyExistingPaqetBlocking() {
-        if (!binaryFile.exists()) return
+    private fun killAnyExistingPaqetBlocking(knownPid: Int? = null) {
+        if (!binaryFile.exists() && knownPid == null) return
         try {
-            val path = binaryFile.absolutePath
-            val escapedPath = path.replace("'", "'\\''")
-            val cmd = "pkill -9 -f '$escapedPath' || true; pkill -9 -f 'config_run.yaml' || true"
+            val pidPart = if (knownPid != null) "kill -9 $knownPid 2>/dev/null || true; " else ""
+            val cmd = pidPart +
+                "for p in \$(pgrep -x paqet 2>/dev/null); do " +
+                "case \"\$(tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null)\" in " +
+                "*config_run.yaml*) kill -9 \"\$p\" 2>/dev/null ;; " +
+                "esac; done; true"
             val p = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
@@ -361,18 +388,28 @@ class PaqetRunner(
      */
     fun startWithYaml(configYaml: String, sessionSummary: String? = null, serverPort: Int? = null): Boolean {
         synchronized(startMutex) {
-            if (!ensureBinary()) return false
-            if (!isRootAvailableBlocking()) return false
+            lastStartError = null
+            if (!ensureBinary()) {
+                lastStartError = "Failed to extract paqet binary."
+                return false
+            }
+            if (!isRootAvailableBlocking()) {
+                lastStartError = "Failed to start paqet core. Please check root access."
+                return false
+            }
             val newPort = serverPort ?: parseServerPortFromYaml(configYaml)
             val myGen = sessionGen.incrementAndGet()
             val prevPort: Int?
             val oldProc: Process?
+            val oldPid: Int?
             synchronized(stateLock) {
                 stopRequested = true
                 prevPort = lastRawPort
                 lastRawPort = newPort
                 oldProc = process
+                oldPid = paqetPid
                 process = null
+                paqetPid = null
                 lastConfigYaml = configYaml
                 lastSessionSummary = sessionSummary
             }
@@ -388,9 +425,10 @@ class PaqetRunner(
             }
             outputReaderThread?.join(500)
             outputReaderThread = null
-            killAnyExistingPaqetBlocking()
+            killAnyExistingPaqetBlocking(oldPid)
 
             if (sessionGen.get() != myGen) {
+                lastStartError = "Connection cancelled."
                 synchronized(stateLock) { if (process == null) _isRunning.value = false }
                 return false
             }
@@ -410,6 +448,7 @@ class PaqetRunner(
             }
 
             if (sessionGen.get() != myGen) {
+                lastStartError = "Connection cancelled."
                 synchronized(stateLock) { if (process == null) _isRunning.value = false }
                 if (newPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(newPort) }
                 return false
@@ -425,7 +464,7 @@ class PaqetRunner(
                 val configPath = configFile.absolutePath
                 val command = "$binaryPath run -c $configPath"
                 logBuffer?.append(AppLogBuffer.TAG_PAQET, "command: $command")
-                val newProc = ProcessBuilder("su", "-c", command)
+                val newProc = ProcessBuilder("su", "-c", "echo \$\$; exec $command")
                     .directory(paqetDir)
                     .redirectErrorStream(true)
                     .start()
@@ -442,25 +481,37 @@ class PaqetRunner(
                 if (aborted) {
                     try { newProc.destroyForcibly() } catch (_: Exception) { newProc.destroy() }
                     killAnyExistingPaqetBlocking()
+                    lastStartError = "Connection cancelled."
                     synchronized(stateLock) { if (process == null) _isRunning.value = false }
                     if (newPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(newPort) }
                     return false
                 }
-                if (logBuffer != null) {
-                    outputReaderThread = Thread {
-                        try {
-                            BufferedReader(InputStreamReader(newProc.inputStream)).useLines { lines ->
-                                lines.forEach { line ->
-                                    logBuffer.append(AppLogBuffer.TAG_PAQET, line)
+                outputReaderThread = Thread {
+                    try {
+                        BufferedReader(InputStreamReader(newProc.inputStream)).use { br ->
+                            var firstLine = true
+                            while (true) {
+                                val line = br.readLine() ?: break
+                                if (firstLine) {
+                                    firstLine = false
+                                    val parsed = line.trim().toIntOrNull()
+                                    if (parsed != null) {
+                                        synchronized(stateLock) {
+                                            if (process === newProc && sessionGen.get() == myGen) {
+                                                paqetPid = parsed
+                                            }
+                                        }
+                                        continue
+                                    }
                                 }
+                                logBuffer?.append(AppLogBuffer.TAG_PAQET, line)
                             }
-                            logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
-                        } catch (_: IOException) {
-                            // Stream closed when process is destroyed (e.g. stop() on another thread)
-                            logBuffer.append(AppLogBuffer.TAG_PAQET, "process exited")
                         }
-                    }.apply { isDaemon = true; start() }
-                }
+                        logBuffer?.append(AppLogBuffer.TAG_PAQET, "process exited")
+                    } catch (_: IOException) {
+                        logBuffer?.append(AppLogBuffer.TAG_PAQET, "process exited")
+                    }
+                }.apply { isDaemon = true; start() }
                 Thread {
                     val exitCode = newProc.waitFor()
                     var crashedYaml: String? = null
@@ -469,6 +520,7 @@ class PaqetRunner(
                         if (process === newProc && sessionGen.get() == myGen) {
                             _isRunning.value = false
                             process = null
+                            paqetPid = null
                             if (!stopRequested) {
                                 crashedYaml = lastConfigYaml
                                 crashedSummary = lastSessionSummary
@@ -482,11 +534,13 @@ class PaqetRunner(
                 }.start()
                 true
             } catch (e: Exception) {
+                lastStartError = "Failed to start paqet: ${e.message}"
                 logBuffer?.append(AppLogBuffer.TAG_SESSION, "start failed: ${e.message}")
                 synchronized(stateLock) {
                     if (sessionGen.get() == myGen) {
                         _isRunning.value = false
                         process = null
+                        paqetPid = null
                     }
                 }
                 false
@@ -502,6 +556,7 @@ class PaqetRunner(
     fun stop() {
         val fwPort: Int?
         val p: Process?
+        val pidToKill: Int?
         val myGen: Long
         synchronized(stateLock) {
             myGen = sessionGen.incrementAndGet()
@@ -511,7 +566,9 @@ class PaqetRunner(
             fwPort = lastRawPort
             lastRawPort = null
             p = process
+            pidToKill = paqetPid
             process = null
+            paqetPid = null
             _isRunning.value = false
         }
         if (fwPort != null) fwExecutor.execute { removeAntiRstRuleBlocking(fwPort) }
@@ -538,14 +595,14 @@ class PaqetRunner(
                 val stillStopped = synchronized(stateLock) { sessionGen.get() == myGen && process == null }
                 if (stillStopped) {
                     outputReaderThread = null
-                    killAnyExistingPaqetBlocking()
+                    killAnyExistingPaqetBlocking(pidToKill)
                 }
             }.start()
         } else {
             Thread {
                 val stillStopped = synchronized(stateLock) { sessionGen.get() == myGen && process == null }
                 if (stillStopped) {
-                    killAnyExistingPaqetBlocking()
+                    killAnyExistingPaqetBlocking(pidToKill)
                 }
             }.start()
         }

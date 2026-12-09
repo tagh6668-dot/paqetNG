@@ -25,6 +25,7 @@ import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -63,7 +64,8 @@ class RealDelayTester(
         val dir: File,
         val process: Process?,
         val antiRstPort: Int?,
-        val cfgFile: File
+        val cfgFile: File,
+        val pidRef: AtomicReference<Int?> = AtomicReference(null)
     )
 
     fun cancel() {
@@ -297,6 +299,12 @@ class RealDelayTester(
 
     private fun getSharedBinary(): File? {
         val srcBin = File(File(context.filesDir, "paqet"), "paqet")
+        val app = context.applicationContext as? com.tagh6668.paqetng.PaqetNGApplication
+        if (app != null) {
+            if (app.paqetRunner.ensureBinary() && srcBin.exists() && srcBin.canExecute()) {
+                return srcBin
+            }
+        }
         if (srcBin.exists() && srcBin.canExecute()) return srcBin
         val dir = File(context.filesDir, "paqet")
         dir.mkdirs()
@@ -304,10 +312,16 @@ class RealDelayTester(
         val candidates = listOf("$abi/paqet", "paqet")
         for (asset in candidates) {
             try {
+                val tmp = File(dir, "paqet.tmp.${android.os.Process.myPid()}")
                 context.assets.open(asset).use { input ->
-                    srcBin.outputStream().use { out -> input.copyTo(out) }
+                    tmp.outputStream().use { out -> input.copyTo(out) }
                 }
-                srcBin.setExecutable(true)
+                tmp.setExecutable(true, false)
+                if (!tmp.renameTo(srcBin)) {
+                    srcBin.delete()
+                    tmp.renameTo(srcBin)
+                }
+                srcBin.setExecutable(true, false)
                 return srcBin
             } catch (_: Exception) {}
         }
@@ -322,8 +336,9 @@ class RealDelayTester(
         val bin = getSharedBinary() ?: run { try { dir.deleteRecursively() } catch (_: Exception) {}; return null }
         val rawPort = parseServerPortFromYaml(yaml)
         if (rawPort != null) installAntiRst(rawPort)
+        val pidRef = AtomicReference<Int?>(null)
         val proc = try {
-            ProcessBuilder("su", "-c", "${bin.absolutePath} run -c ${cfgFile.absolutePath}")
+            ProcessBuilder("su", "-c", "echo \$\$; exec ${bin.absolutePath} run -c ${cfgFile.absolutePath}")
                 .directory(dir)
                 .redirectErrorStream(true)
                 .start()
@@ -333,8 +348,21 @@ class RealDelayTester(
             try { dir.deleteRecursively() } catch (_: Exception) {}
             return null
         }
-        Thread { try { proc.inputStream.bufferedReader().forEachLine { } } catch (_: Exception) {} }.apply { isDaemon = true; start() }
-        return TesterHandle(config.id, port, dir, proc, rawPort, cfgFile)
+        Thread {
+            try {
+                proc.inputStream.bufferedReader().use { br ->
+                    var first = true
+                    while (true) {
+                        val line = br.readLine() ?: break
+                        if (first) {
+                            first = false
+                            line.trim().toIntOrNull()?.let { pidRef.set(it) }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true; start() }
+        return TesterHandle(config.id, port, dir, proc, rawPort, cfgFile, pidRef)
     }
 
     private fun killHandle(h: TesterHandle) {
@@ -344,10 +372,17 @@ class RealDelayTester(
             else { val t = Thread { h.process?.waitFor() }; t.start(); t.join(500) }
         } catch (_: Exception) {}
         try { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) h.process?.destroyForcibly() } catch (_: Exception) {}
-        // Match on unique dir name (never truncated by toybox pkill -f) with adequate su timeout
-        // BEFORE deleting the directory or releasing the anti-RST rule.
-        val pattern = h.dir.name.replace("'", "'\\''")
-        runSu("pkill -9 -f '$pattern' || true", timeoutSeconds = 3)
+        // Kill exact tracked PID plus any matching `paqet` process (via pgrep -x paqet + /proc/$p/cmdline)
+        // — immune to toybox `pkill -f` self-kill — BEFORE deleting dir or releasing anti-RST.
+        val trackedPid = h.pidRef.get()
+        val pidKill = if (trackedPid != null) "kill -9 $trackedPid 2>/dev/null || true; " else ""
+        val dirName = h.dir.name.replace("'", "'\\''")
+        val cmd = pidKill +
+            "for p in \$(pgrep -x paqet 2>/dev/null); do " +
+            "case \"\$(tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null)\" in " +
+            "*'$dirName'*) kill -9 \"\$p\" 2>/dev/null ;; " +
+            "esac; done; true"
+        runSu(cmd, timeoutSeconds = 3)
         try { h.dir.deleteRecursively() } catch (_: Exception) {}
         if (h.antiRstPort != null) removeAntiRst(h.antiRstPort)
     }
@@ -441,7 +476,11 @@ class RealDelayTester(
     fun cleanupOrphanedDirs() {
         try {
             if (activeHandles.isEmpty()) {
-                runSu("pkill -9 -f 'paqet_test_' || true", timeoutSeconds = 3)
+                val cmd = "for p in \$(pgrep -x paqet 2>/dev/null); do " +
+                    "case \"\$(tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null)\" in " +
+                    "*paqet_test_*) kill -9 \"\$p\" 2>/dev/null ;; " +
+                    "esac; done; true"
+                runSu(cmd, timeoutSeconds = 3)
             }
             context.filesDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("paqet_test_") }?.forEach {
                 try { it.deleteRecursively() } catch (_: Exception) {}

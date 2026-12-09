@@ -1,5 +1,16 @@
 # Changelog
 
+## [v1.3.19]
+
+### Fix
+- **رفع خطای `ETXTBSY (Text file busy)` هنگام اتصال بعد از اجرای تست تاخیر (`PaqetRunner.kt` و `RealDelayTester.kt`)**:
+  - استخراج باینری `paqet` از APK به صورت اتمیک (نوشتن در فایل موقت و `renameTo`) همراه با قفل `binaryLock` انجام می‌شود تا اگر نسخه قبلی در حال اجرا باشد، خطای `Text file busy` رخ ندهد.
+  - `RealDelayTester.getSharedBinary()` نیز پیش از تست با `ensureBinary()` همگام‌سازی می‌شود.
+- **حذف کامل باگ self-kill در `toybox pkill -f` و ردیابی دقیق PID (`PaqetRunner.kt` و `RealDelayTester.kt`)**:
+  - پروسه‌های روت با `echo $$; exec ...` اجرا شده و PID دقیق آن‌ها ذخیره و مستقیماً با `kill -9 <pid>` متوقف می‌شوند.
+  - پاکسازی fallback از `pgrep -x paqet` + بررسی `/proc/<pid>/cmdline` استفاده می‌کند تا `pkill -f` هرگز پوسته `su`/`sh` خود را پیش از کشتن `paqet` نبندد.
+- **نمایش پیام خطای دقیق‌تر در `HomeViewModel.kt`** به‌جای خطای ثابت root در صورت خطای باینری/اجرا.
+
 ## [v1.3.18]
 
 ### Fix

@@ -257,8 +257,9 @@ class HomeViewModel(
                 }
             } else {
                 _connectedConfigId.value = null
+                val msg = paqetRunner.lastStartError ?: "Failed to start paqet core. Please check root access."
                 withContext(Dispatchers.Main) {
-                    android.widget.Toast.makeText(appContext, "Failed to start paqet core. Please check root access.", android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(appContext, msg, android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }
